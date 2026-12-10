@@ -20,7 +20,7 @@ class WorkerTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.db = self.root / "library.sqlite"
         self.samples = [self.root / "kick.wav", self.root / "snare.wav"]
         self.mtime = 1_700_000_000_000_000_000
