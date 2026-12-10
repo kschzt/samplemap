@@ -15,10 +15,17 @@ pub fn db_path(app: &tauri::AppHandle) -> Result<PathBuf> {
             // One-time migrate from previous app_data_dir if needed
             if !unified.exists() {
                 // prior Tauri app_data_dir location
-                if let Ok(old_base) = app.path().app_data_dir() { let old = old_base.join("synthmap.sqlite"); if old.exists() { let _ = std::fs::copy(&old, &unified); } }
+                if let Ok(old_base) = app.path().app_data_dir() {
+                    let old = old_base.join("synthmap.sqlite");
+                    if old.exists() {
+                        let _ = std::fs::copy(&old, &unified);
+                    }
+                }
                 // migrate from old SynthMap folder/name
                 let old_named = local_pb.join("SynthMap").join("synthmap.sqlite");
-                if !unified.exists() && old_named.exists() { let _ = std::fs::copy(&old_named, &unified); }
+                if !unified.exists() && old_named.exists() {
+                    let _ = std::fs::copy(&old_named, &unified);
+                }
             }
             return Ok(unified);
         }
@@ -33,10 +40,21 @@ pub fn db_path(app: &tauri::AppHandle) -> Result<PathBuf> {
             let unified = base.join("samplemap.sqlite");
             let _ = std::fs::create_dir_all(&base);
             if !unified.exists() {
-                if let Ok(old_base) = app.path().app_data_dir() { let old = old_base.join("synthmap.sqlite"); if old.exists() { let _ = std::fs::copy(&old, &unified); } }
+                if let Ok(old_base) = app.path().app_data_dir() {
+                    let old = old_base.join("synthmap.sqlite");
+                    if old.exists() {
+                        let _ = std::fs::copy(&old, &unified);
+                    }
+                }
                 // migrate from old synthmap path
-                let old_named = home_pb.join(".local").join("share").join("synthmap").join("synthmap.sqlite");
-                if !unified.exists() && old_named.exists() { let _ = std::fs::copy(&old_named, &unified); }
+                let old_named = home_pb
+                    .join(".local")
+                    .join("share")
+                    .join("synthmap")
+                    .join("synthmap.sqlite");
+                if !unified.exists() && old_named.exists() {
+                    let _ = std::fs::copy(&old_named, &unified);
+                }
             }
             return Ok(unified);
         }
@@ -52,54 +70,15 @@ pub fn db_path(app: &tauri::AppHandle) -> Result<PathBuf> {
 }
 
 pub fn open_or_create(path: &Path) -> Result<Connection> {
-    let mut conn = Connection::open(path).with_context(|| format!("open db at {}", path.display()))?;
-    conn.pragma_update(None, "journal_mode", &"WAL")?;
-    conn.pragma_update(None, "synchronous", &"NORMAL")?;
-    migrate(&mut conn)?;
+    let conn = Connection::open(path).with_context(|| format!("open db at {}", path.display()))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    migrate(&conn)?;
     Ok(conn)
 }
 
-fn migrate(conn: &mut Connection) -> Result<()> {
-    conn.execute_batch(
-        r#"
-        CREATE TABLE IF NOT EXISTS meta (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS files (
-            id INTEGER PRIMARY KEY,
-            path TEXT UNIQUE NOT NULL,
-            name TEXT NOT NULL,
-            size_bytes INTEGER NOT NULL,
-            duration REAL,
-            mtime INTEGER NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS embeddings (
-            file_id INTEGER PRIMARY KEY,
-            dim INTEGER NOT NULL,
-            vec BLOB NOT NULL,
-            FOREIGN KEY(file_id) REFERENCES files(id) ON DELETE CASCADE
-        );
-
-        CREATE TABLE IF NOT EXISTS coords (
-            file_id INTEGER PRIMARY KEY,
-            x REAL NOT NULL,
-            y REAL NOT NULL,
-            FOREIGN KEY(file_id) REFERENCES files(id) ON DELETE CASCADE
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
-        CREATE INDEX IF NOT EXISTS idx_embeddings_file ON embeddings(file_id);
-        CREATE INDEX IF NOT EXISTS idx_coords_file ON coords(file_id);
-        "#,
-    )?;
-
-    conn.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version','1')",
-        [],
-    )?;
+fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(include_str!("../python/schema.sql"))?;
     Ok(())
 }
 
@@ -108,11 +87,11 @@ pub struct FileRow<'a> {
     pub name: &'a str,
     pub size_bytes: i64,
     pub duration: Option<f64>,
+    // Nanoseconds since the Unix epoch.
     pub mtime: i64,
 }
 
 pub fn upsert_file(conn: &Connection, f: &FileRow) -> Result<()> {
-    // Update only if new or modified by mtime
     conn.execute(
         r#"
         INSERT INTO files(path, name, size_bytes, duration, mtime)
@@ -122,7 +101,7 @@ pub fn upsert_file(conn: &Connection, f: &FileRow) -> Result<()> {
             size_bytes=excluded.size_bytes,
             duration=excluded.duration,
             mtime=excluded.mtime
-        WHERE files.mtime <> excluded.mtime;
+        WHERE files.mtime <> excluded.mtime OR files.size_bytes <> excluded.size_bytes;
         "#,
         params![f.path, f.name, f.size_bytes, f.duration, f.mtime],
     )?;
@@ -133,4 +112,48 @@ pub fn file_count(conn: &Connection) -> Result<i64> {
     let mut stmt = conn.prepare("SELECT COUNT(*) FROM files")?;
     let cnt: i64 = stmt.query_row([], |r| r.get(0))?;
     Ok(cnt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_changes_invalidate_cache_but_unchanged_files_keep_it() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        migrate(&conn)?;
+        let mut file = FileRow {
+            path: "/samples/kick.wav",
+            name: "kick.wav",
+            size_bytes: 100,
+            duration: None,
+            mtime: 1_700_000_000_000_000_000,
+        };
+        upsert_file(&conn, &file)?;
+        let cache = "INSERT INTO embeddings VALUES(1, 1, x'00000000');
+                     INSERT INTO coords VALUES(1, 0.25, 0.5);";
+        conn.execute_batch(cache)?;
+        upsert_file(&conn, &file)?;
+        let counts = || -> rusqlite::Result<(i64, i64)> {
+            conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM embeddings), (SELECT COUNT(*) FROM coords)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        };
+        assert_eq!(counts()?, (1, 1));
+
+        for (mtime, size_bytes) in [
+            (file.mtime + 100, file.size_bytes),
+            (file.mtime + 100, file.size_bytes + 1),
+        ] {
+            file.mtime = mtime;
+            file.size_bytes = size_bytes;
+            upsert_file(&conn, &file)?;
+            assert_eq!(counts()?, (0, 0));
+            assert_eq!(file_count(&conn)?, 1);
+            conn.execute_batch(cache)?;
+        }
+        Ok(())
+    }
 }
