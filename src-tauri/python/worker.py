@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import List, Tuple
 
 WIN = (os.name == 'nt')
+CLAP_VERSION = '1.1.7'  # Older releases parse the worker's argv when imported.
 
 
 def appdata_dir() -> Path:
@@ -42,13 +43,13 @@ def ensure_venv_and_deps() -> None:
         vdir = appdata_dir() / 'venv'
         print(f'[worker] creating venv at {vdir}', flush=True)
         subprocess.check_call([sys.executable, '-m', 'venv', str(vdir)])
-    # Install deps if laion_clap missing
-    try:
-        subprocess.check_call([str(py), '-c', 'import laion_clap'])
-        have = True
-    except subprocess.CalledProcessError:
-        have = False
-    if not have:
+    probe = (
+        "from importlib.metadata import version, PackageNotFoundError\n"
+        "try: installed = version('laion-clap')\n"
+        "except PackageNotFoundError: installed = None\n"
+        f"raise SystemExit(installed != {CLAP_VERSION!r})"
+    )
+    if subprocess.run([str(py), '-c', probe]).returncode != 0:
         print('[worker] installing dependencies...', flush=True)
         pkgs = [
             'numpy',
@@ -58,7 +59,7 @@ def ensure_venv_and_deps() -> None:
             # torch cpu builds; let pip resolve platform wheel
             'torch',
             'torchvision',
-            'laion-clap',
+            f'laion-clap=={CLAP_VERSION}',
         ]
         subprocess.check_call([str(py), '-m', 'pip', 'install', '--upgrade', 'pip'])
         subprocess.check_call([str(py), '-m', 'pip', 'install'] + pkgs)
@@ -79,8 +80,8 @@ def reexec_in_venv(argv: List[str]) -> None:
 
 def load_model(device: str = 'cpu'):
     import laion_clap
-    # HTSAT-base audio encoder; fusion off (audio only)
-    model = laion_clap.CLAP_Module(enable_fusion=False, amodel='HTSAT-base')
+    # The default non-fusion checkpoint (630k-audioset-best.pt) uses HTSAT-tiny.
+    model = laion_clap.CLAP_Module(enable_fusion=False, amodel='HTSAT-tiny')
     try:
         model.load_ckpt()  # type: ignore[attr-defined]
     except Exception as e:
