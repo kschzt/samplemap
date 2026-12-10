@@ -21,7 +21,13 @@ pub struct ScanStatus {
 
 impl Default for ScanStatus {
     fn default() -> Self {
-        Self { stage: "idle".into(), processed: 0, total: 0, done: false, error: None }
+        Self {
+            stage: "idle".into(),
+            processed: 0,
+            total: 0,
+            done: false,
+            error: None,
+        }
     }
 }
 
@@ -30,7 +36,11 @@ pub struct ScanManager {
 }
 
 impl Default for ScanManager {
-    fn default() -> Self { Self { jobs: Mutex::new(Default::default()) } }
+    fn default() -> Self {
+        Self {
+            jobs: Mutex::new(Default::default()),
+        }
+    }
 }
 
 pub fn start_scan(app: tauri::AppHandle, root: String, mgr: Arc<ScanManager>) -> String {
@@ -60,7 +70,13 @@ fn do_scan(app: &tauri::AppHandle, root: &str, status: &Arc<Mutex<ScanStatus>>) 
             .into_iter()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
-            .filter(|e| e.path().extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("wav")).unwrap_or(false))
+            .filter(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| x.eq_ignore_ascii_case("wav"))
+                    .unwrap_or(false)
+            })
             .count();
         s.processed = 0;
     }
@@ -68,11 +84,21 @@ fn do_scan(app: &tauri::AppHandle, root: &str, status: &Arc<Mutex<ScanStatus>>) 
     let dbfile = db_path(app)?;
     let mut conn = open_or_create(&dbfile)?;
 
-    for entry in WalkDir::new(root).follow_links(true).into_iter().filter_map(|e| e.ok()) {
+    for entry in WalkDir::new(root)
+        .follow_links(true)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         let p = entry.path();
-        if !entry.file_type().is_file() { continue; }
-        if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("wav")).unwrap_or(false) {
-            let _ = upsert_one(&mut conn, p);
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if p.extension()
+            .and_then(|x| x.to_str())
+            .map(|x| x.eq_ignore_ascii_case("wav"))
+            .unwrap_or(false)
+        {
+            upsert_one(&mut conn, p)?;
             let mut s = status.lock();
             s.processed += 1;
         }
@@ -102,16 +128,21 @@ fn do_scan(app: &tauri::AppHandle, root: &str, status: &Arc<Mutex<ScanStatus>>) 
 fn upsert_one(conn: &mut Connection, path: &Path) -> Result<()> {
     let meta = fs::metadata(path)?;
     let size_bytes = meta.len() as i64;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let mtime = i64::try_from(
+        meta.modified()?
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_nanos(),
+    )?;
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
 
     let duration = wav_duration_seconds(path).ok();
-    let row = FileRow { path: &path.to_string_lossy(), name, size_bytes, duration, mtime };
+    let row = FileRow {
+        path: &path.to_string_lossy(),
+        name,
+        size_bytes,
+        duration,
+        mtime,
+    };
     upsert_file(conn, &row)
 }
 
@@ -121,4 +152,32 @@ fn wav_duration_seconds(path: &Path) -> Result<f64> {
     let samples_per_ch = r.duration() as f64; // per channel count
     let sr = spec.sample_rate as f64;
     Ok(samples_per_ch / sr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_preserves_subsecond_modification_time() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("samplemap-{}.wav", Uuid::new_v4()));
+        let file = fs::File::create(&path)?;
+        file.set_modified(
+            SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_700),
+        )?;
+        let expected = i64::try_from(
+            file.metadata()?
+                .modified()?
+                .duration_since(SystemTime::UNIX_EPOCH)?
+                .as_nanos(),
+        )?;
+        drop(file);
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(include_str!("../python/schema.sql"))?;
+        upsert_one(&mut conn, &path)?;
+        let stored: i64 = conn.query_row("SELECT mtime FROM files", [], |r| r.get(0))?;
+        fs::remove_file(path)?;
+        assert_eq!(stored, expected);
+        Ok(())
+    }
 }

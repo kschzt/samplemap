@@ -81,20 +81,10 @@ def load_model(device: str = 'cpu'):
     import laion_clap
     # HTSAT-base audio encoder; fusion off (audio only)
     model = laion_clap.CLAP_Module(enable_fusion=False, amodel='HTSAT-base')
-    # Auto-download pretrained weights
-    # laion_clap auto-downloads when calling .load_ckpt if given a preset
-    # Use helper to fetch default audio-only checkpoint
     try:
-        from laion_clap.training.data import get_audio_feature
-    except Exception:
-        pass
-    # Newer laion_clap exposes get_model; fallback to manual CLAP_Module
-    try:
-        # Attempt auto download path
         model.load_ckpt()  # type: ignore[attr-defined]
-    except Exception:
-        # Some versions require explicit path; attempt default hub model
-        pass
+    except Exception as e:
+        raise RuntimeError(f"Could not load pretrained CLAP checkpoint: {e}") from e
     model.eval()
     try:
         import torch
@@ -141,8 +131,7 @@ def embed_files(model, paths: List[Path], sr: int, duration: float, device: str)
 def run_pipeline(db_path: Path, dur: float, neighbors: int, min_dist: float, limit: int | None = None, device: str = 'auto', mode: str = 'all') -> None:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    conn.execute("CREATE TABLE IF NOT EXISTS embeddings (file_id INTEGER PRIMARY KEY, dim INTEGER NOT NULL, vec BLOB NOT NULL)")
-    conn.execute("CREATE TABLE IF NOT EXISTS coords (file_id INTEGER PRIMARY KEY, x REAL NOT NULL, y REAL NOT NULL)")
+    conn.executescript(Path(__file__).with_name('schema.sql').read_text())
 
     # Fetch files without embeddings
     q = "SELECT id, path FROM files WHERE id NOT IN (SELECT file_id FROM embeddings) ORDER BY id"
@@ -228,21 +217,9 @@ def run_pipeline(db_path: Path, dur: float, neighbors: int, min_dist: float, lim
     conn.close()
 
 def ingest(db_path: Path, root: Path) -> None:
-    import time
     import soundfile as sf
     conn = sqlite3.connect(db_path)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS files (
-            id INTEGER PRIMARY KEY,
-            path TEXT UNIQUE NOT NULL,
-            name TEXT NOT NULL,
-            size_bytes INTEGER NOT NULL,
-            duration REAL,
-            mtime INTEGER NOT NULL
-        )
-        """
-    )
+    conn.executescript(Path(__file__).with_name('schema.sql').read_text())
     # walk
     root = root.resolve()
     print(f"[worker] ingest {root}")
@@ -254,7 +231,7 @@ def ingest(db_path: Path, root: Path) -> None:
             p = Path(dirpath) / fn
             try:
                 st = p.stat()
-                mtime = int(st.st_mtime)
+                mtime = st.st_mtime_ns
                 size_bytes = int(st.st_size)
                 try:
                     info = sf.info(str(p))
@@ -274,7 +251,7 @@ def ingest(db_path: Path, root: Path) -> None:
           size_bytes=excluded.size_bytes,
           duration=excluded.duration,
           mtime=excluded.mtime
-        WHERE files.mtime <> excluded.mtime
+        WHERE files.mtime <> excluded.mtime OR files.size_bytes <> excluded.size_bytes
         """,
         to_add,
     )
@@ -316,4 +293,8 @@ def main() -> int:
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception as e:
+        print(f'[worker] error: {e}', file=sys.stderr, flush=True)
+        raise SystemExit(1)

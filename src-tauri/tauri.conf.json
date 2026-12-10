@@ -2,9 +2,9 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Sample Map",
   "version": "0.1.0",
-  "identifier": "com.tauri.dev",
+  "identifier": "io.github.kschzt.samplemap",
   "build": {
-    "frontendDist": "dist",
+    "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
     "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build"
@@ -26,6 +26,10 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": [
+      "python/worker.py",
+      "python/schema.sql"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
